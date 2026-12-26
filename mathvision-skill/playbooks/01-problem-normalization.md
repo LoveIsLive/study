@@ -1,7 +1,7 @@
 # 阶段 1:题目规范化(problem_normalization)
 
 > 提炼自平台的 `ProblemNormalizationPrompts`(生成与复核两套规则)和 `ProblemNormalizationNode`。
-> 产物格式见 [../formats/problem-bundle.md](../formats/problem-bundle.md)。
+> 产物格式见 [../formats/problem-bundle.md](../formats/problem-bundle.md);检查清单见 [../checklists/problem-normalization.md](../checklists/problem-normalization.md)。
 
 ## 这个阶段要解决什么
 
@@ -15,7 +15,7 @@
 ## 输入
 
 - 用户的文字、图片、文本附件。多张图片可能分别承载题干、图形或两者。
-- 用户是否已说明想要的呈现方式(默认 Manim 视频)。
+- 用户想要的呈现方式:Manim 视频(默认),或可交互的 GeoGebra 图形。不确定就问(见 [../SKILL.md](../SKILL.md) 的"先选目标")。它不进 ProblemBundle 的模型产出,只在落盘时写进 `output_target`。
 
 ## 推荐做法
 
@@ -86,7 +86,7 @@
 - 一遍还是两遍(见上)。
 - 题干有歧义或图片模糊到影响数学含义时,**直接问用户**,不要猜。猜错的代价是整条流水线白做。
 - 用户同时给了多道题时,先和用户确认这次做哪一道,或者是否分别做。
-- 旁白开关(是否需要语音讲解)可以在这里顺带问,也可以到阶段 3 前再问。它不属于 ProblemBundle,但尽早问清能避免后面返工。
+- (只有 Manim)旁白开关(是否需要语音讲解)可以在这里顺带问,也可以到阶段 3 前再问。它不属于 ProblemBundle,但尽早问清能避免后面返工。GeoGebra 没有旁白,不用问。
 
 ## 完成的标准
 

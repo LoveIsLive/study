@@ -1,7 +1,7 @@
 # 阶段 2:推理图(reasoning_graph)
 
 > 提炼自平台的 `ExplorationPrompts`(概念图、解题图、模式判断)、`EnrichmentPrompts` 和 `SystemPrompts` 中的相关公共规则;归一化规则取自 `ExplorationNode`。
-> 产物格式见 [../formats/knowledge-graph.md](../formats/knowledge-graph.md)。
+> 产物格式见 [../formats/knowledge-graph.md](../formats/knowledge-graph.md);检查清单见 [../checklists/reasoning-graph.md](../checklists/reasoning-graph.md)。
 
 ## 这个阶段要解决什么
 
@@ -32,7 +32,7 @@
 ### 总体思路
 
 - **用画面和运动建立直觉**:优先考虑具体的视觉情境、运动、变换、构造或对比。运动要服务两件事:让对象、条件和目标看得见;揭示真正关键的洞察。
-- **运动不是必须的**:标注、公式、简短旁白、静态说明可以命名、总结或形式化已经可见的东西。不要为了给每个节点加动画而凑冗余节点。
+- **运动不是必须的**:标注、公式、简短旁白(Manim)、静态说明可以命名、总结或形式化已经可见的东西。不要为了给每个节点加动画而凑冗余节点。
 - 避免:没有视觉锚点的纯文字堆砌;为显然的定义或简单等式单独做动画证明节点;近似重复的观察;不增进理解的装饰性运动。
 
 ### 解题图的推荐结构

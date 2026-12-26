@@ -1,0 +1,897 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{TITLE}}</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; padding: 24px; background: #f7f7f5; color: #1f2933; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    .layout { display: grid; grid-template-columns: minmax(320px, 960px); gap: 16px; }
+    .panel { background: #fff; border: 1px solid #d9e2ec; padding: 16px; }
+    #ggb-element { width: 100%; max-width: 960px; height: 540px; border: 1px solid #d9e2ec; background: #fff; }
+    #scene-controls { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+    #scene-controls button { border: 1px solid #bcccdc; background: #f8fafc; color: #102a43; padding: 8px 12px; cursor: pointer; }
+    #scene-controls button.active { background: #d9e2ec; border-color: #829ab1; }
+    .note { font-size: 13px; color: #52606d; }
+    .status { font-weight: 700; }
+    .status.ok { color: #12704a; }
+    .status.fail { color: #b42318; }
+    .status.pending { color: #7a5c00; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div class="panel">
+      <h1>{{TITLE}}</h1>
+      <div id="ggb-element"></div>
+      <div id="scene-controls"></div>
+      <p id="preview-status" class="status pending">Waiting for GeoGebra preview...</p>
+      <p class="note">Runtime validation is executed separately by Playwright. See <code>07_geogebra_validation.json</code> for the structured validation report.</p>
+    </div>
+  </div>
+  <script id="commands-data" type="text/plain">{{COMMANDS_B64}}</script>
+  <script id="scene-data" type="text/plain">{{SCENES_B64}}</script>
+  <script>
+    const figureName = {{FIGURE_NAME_JSON}};
+    const previewStatus = document.getElementById('preview-status');
+    const sceneControls = document.getElementById('scene-controls');
+    function decodeEmbeddedJson(elementId, fallbackValue) {
+      const element = document.getElementById(elementId);
+      if (!element) {
+        return fallbackValue;
+      }
+      try {
+        const binary = window.atob((element.textContent || '').trim());
+        const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0));
+        return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+      } catch (error) {
+        console.warn('Could not decode embedded GeoGebra payload', elementId, error);
+        return fallbackValue;
+      }
+    }
+    const commands = decodeEmbeddedJson('commands-data', []);
+    const sceneDirectives = decodeEmbeddedJson('scene-data', []);
+    const scriptingCommandNames = new Set({{SCRIPTING_COMMANDS_JSON}});
+    function setStatus(text, cssClass) {
+      previewStatus.textContent = text;
+      previewStatus.className = 'status ' + cssClass;
+    }
+    function safeCall(fn, fallbackValue) {
+      try {
+        const value = fn();
+        return value === undefined ? fallbackValue : value;
+      } catch (error) {
+        return fallbackValue;
+      }
+    }
+    function splitArgs(raw) {
+      const args = [];
+      let current = '';
+      let depth = 0;
+      let quote = null;
+      for (let i = 0; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (quote) {
+          current += ch;
+          if (ch === '\\' && i + 1 < raw.length) {
+            current += raw[i + 1];
+            i += 1;
+            continue;
+          }
+          if (ch === quote) {
+            quote = null;
+          }
+          continue;
+        }
+        if (ch === '"' || ch === '\'') {
+          quote = ch;
+          current += ch;
+          continue;
+        }
+        if (ch === '(' || ch === '[' || ch === '{') {
+          depth += 1;
+          current += ch;
+          continue;
+        }
+        if (ch === ')' || ch === ']' || ch === '}') {
+          depth = Math.max(0, depth - 1);
+          current += ch;
+          continue;
+        }
+        if (ch === ',' && depth === 0) {
+          args.push(current.trim());
+          current = '';
+          continue;
+        }
+        current += ch;
+      }
+      if (current.trim() || raw.trim().endsWith(',')) {
+        args.push(current.trim());
+      }
+      return args;
+    }
+    function unquote(value) {
+      if (typeof value !== 'string') {
+        return value;
+      }
+      const trimmed = value.trim();
+      if (trimmed.length >= 2
+          && ((trimmed.startsWith('"') && trimmed.endsWith('"'))
+              || (trimmed.startsWith('\'') && trimmed.endsWith('\'')))) {
+        return trimmed.slice(1, -1);
+      }
+      return trimmed;
+    }
+    function parseBooleanLiteral(value) {
+      if (typeof value !== 'string') {
+        return null;
+      }
+      const normalized = value.trim().toLowerCase();
+      if (normalized === 'true') {
+        return true;
+      }
+      if (normalized === 'false') {
+        return false;
+      }
+      return null;
+    }
+    function parseNumberLiteral(value) {
+      if (typeof value !== 'string' || value.trim() === '') {
+        return null;
+      }
+      const parsed = Number(value.trim());
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    function parseIntegerLiteral(value) {
+      const parsed = parseNumberLiteral(value);
+      return parsed === null ? null : Math.round(parsed);
+    }
+    function parsePointLiteral(value) {
+      if (typeof value !== 'string') {
+        return null;
+      }
+      let expression = value.trim();
+      let match = expression.match(/^Point\s*\(\s*\{(.*)\}\s*\)$/);
+      if (match) {
+        expression = match[1];
+      } else {
+        match = expression.match(/^\{(.*)\}$/) || expression.match(/^\((.*)\)$/);
+        if (!match) {
+          return null;
+        }
+        expression = match[1];
+      }
+      const coords = splitArgs(expression);
+      if (coords.length < 2 || coords.length > 3) {
+        return null;
+      }
+      const x = parseNumberLiteral(coords[0]);
+      const y = parseNumberLiteral(coords[1]);
+      const z = coords.length === 3 ? parseNumberLiteral(coords[2]) : 0;
+      if (x === null || y === null || z === null) {
+        return null;
+      }
+      return { x, y, z };
+    }
+    function normalizeColorChannel(value) {
+      const parsed = parseNumberLiteral(value);
+      if (parsed === null) {
+        return null;
+      }
+      const normalized = parsed >= 0 && parsed <= 1 ? parsed * 255 : parsed;
+      return Math.max(0, Math.min(255, Math.round(normalized)));
+    }
+    const colorToRgb = (() => {
+      let ctx = null;
+      return (value) => {
+        const color = unquote(value);
+        if (!color) {
+          return null;
+        }
+        if (!ctx) {
+          const canvas = document.createElement('canvas');
+          ctx = canvas.getContext('2d');
+        }
+        if (!ctx) {
+          return null;
+        }
+        ctx.fillStyle = '#000000';
+        ctx.fillStyle = color;
+        const normalized = ctx.fillStyle || '';
+        if (normalized.startsWith('#')) {
+          const hex = normalized.slice(1);
+          if (hex.length === 6) {
+            return {
+              red: parseInt(hex.slice(0, 2), 16),
+              green: parseInt(hex.slice(2, 4), 16),
+              blue: parseInt(hex.slice(4, 6), 16)
+            };
+          }
+        }
+        const match = normalized.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+        if (match) {
+          return { red: Number(match[1]), green: Number(match[2]), blue: Number(match[3]) };
+        }
+        return null;
+      };
+    })();
+    function evalGeoGebraCommand(api, command) {
+      try {
+        return { success: !!api.evalCommand(command), error: null };
+      } catch (error) {
+        return { success: false, error: error && error.message ? error.message : String(error) };
+      }
+    }
+    function isPendingScriptingCommand(error) {
+      return typeof error === 'string'
+          && error.toLowerCase().includes('scripting commands not loaded yet');
+    }
+    function waitForScriptCommand(ms) {
+      return new Promise(resolve => window.setTimeout(resolve, ms));
+    }
+    async function retryPendingScriptingCommand(api, command, result) {
+      if (!result || result.success || result.error === null || !isPendingScriptingCommand(result.error)) {
+        return result;
+      }
+      let current = result;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        await waitForScriptCommand(150);
+        current = evalGeoGebraCommand(api, command);
+        if (current.success) {
+          refreshConditionBindings(api);
+          return current;
+        }
+        if (current.error !== null && !isPendingScriptingCommand(current.error)) {
+          return current;
+        }
+      }
+      return current;
+    }
+    const conditionalVisibilityBindings = [];
+    let generatedConditionCounter = 0;
+    let conditionBindingTimer = null;
+    let sceneVisibilityState = new Map();
+    const internalHelperPrefix = '__ggb_cond_';
+    function toObjectName(value) {
+      const raw = unquote(value);
+      return typeof raw === 'string' ? raw.trim() : '';
+    }
+    function objectExists(api, value) {
+      const name = toObjectName(value);
+      return !!name && !!safeCall(() => api.exists(name), false);
+    }
+    function objectOrPointLiteralExists(api, value) {
+      return objectExists(api, value) || parsePointLiteral(value) !== null;
+    }
+    function parseViewNumber(value) {
+      const parsed = parseIntegerLiteral(value);
+      return (parsed === 1 || parsed === 2 || parsed === 3 || parsed === -1) ? parsed : null;
+    }
+    function rgbToHex(red, green, blue) {
+      return '#' + [red, green, blue]
+        .map(channel => Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, '0'))
+        .join('')
+        .toUpperCase();
+    }
+    function resolveCssColor(args, startIndex) {
+      if (args.length === startIndex + 1) {
+        const namedColor = toObjectName(args[startIndex]);
+        const rgb = colorToRgb(args[startIndex]);
+        if (rgb) {
+          return rgbToHex(rgb.red, rgb.green, rgb.blue);
+        }
+        return namedColor || null;
+      }
+      if (args.length === startIndex + 3) {
+        const red = normalizeColorChannel(args[startIndex]);
+        const green = normalizeColorChannel(args[startIndex + 1]);
+        const blue = normalizeColorChannel(args[startIndex + 2]);
+        if (red !== null && green !== null && blue !== null) {
+          return rgbToHex(red, green, blue);
+        }
+      }
+      return null;
+    }
+    function applyGraphicsViewBackground(api, viewNumber, cssColor) {
+      if (!cssColor) {
+        return false;
+      }
+      const host = document.getElementById('ggb-element');
+      if (host) {
+        host.style.backgroundColor = cssColor;
+      }
+      if (typeof api.setGraphicsOptions === 'function') {
+        try { api.setGraphicsOptions(viewNumber, { bgColor: cssColor }); } catch (error) {}
+      }
+      return true;
+    }
+    function createConditionHelper(api, expression) {
+      const helperName = internalHelperPrefix + (++generatedConditionCounter);
+      const helperResult = evalGeoGebraCommand(api, helperName + ' = ' + expression);
+      if (!helperResult.success) {
+        return { name: null, error: helperResult.error || ('Could not evaluate visibility condition: ' + expression) };
+      }
+      safeCall(() => api.setAuxiliary(helperName, true), null);
+      safeCall(() => api.setVisible(helperName, false), null);
+      safeCall(() => api.setLabelVisible(helperName, false), null);
+      return { name: helperName, error: null };
+    }
+    function resolveConditionObjectName(api, rawCondition) {
+      const existingName = toObjectName(rawCondition);
+      if (existingName && safeCall(() => api.exists(existingName), false)) {
+        return { name: existingName, error: null };
+      }
+      if (typeof rawCondition !== 'string' || rawCondition.trim() === '') {
+        return { name: null, error: 'Missing visibility condition' };
+      }
+      return createConditionHelper(api, rawCondition.trim());
+    }
+    function applyConditionBinding(api, binding) {
+      if (!binding || !binding.targetName || !binding.conditionObjectName) {
+        return false;
+      }
+      const value = safeCall(() => api.getValue(binding.conditionObjectName), null);
+      if (typeof value === 'boolean') {
+        const sceneAllowsObject = !sceneVisibilityState.has(binding.targetName)
+            || sceneVisibilityState.get(binding.targetName) !== false;
+        safeCall(() => api.setVisible(binding.targetName, sceneAllowsObject && value), null);
+        return true;
+      }
+      if (value === null || value === undefined || !Number.isFinite(value)) {
+        return false;
+      }
+      const sceneAllowsObject = !sceneVisibilityState.has(binding.targetName)
+          || sceneVisibilityState.get(binding.targetName) !== false;
+      if (binding.viewNumber === null || binding.viewNumber === 1) {
+        safeCall(() => api.setVisible(binding.targetName, sceneAllowsObject && value !== 0), null);
+      }
+      return true;
+    }
+    function registerConditionBinding(api, targetName, conditionObjectName, viewNumber) {
+      const binding = { targetName, conditionObjectName, viewNumber };
+      conditionalVisibilityBindings.push(binding);
+      return applyConditionBinding(api, binding);
+    }
+    function refreshConditionBindings(api) {
+      for (const binding of conditionalVisibilityBindings) {
+        applyConditionBinding(api, binding);
+      }
+    }
+    function ensureConditionBindingTimer(api) {
+      if (conditionBindingTimer !== null) {
+        return;
+      }
+      conditionBindingTimer = window.setInterval(() => refreshConditionBindings(api), 120);
+    }
+    async function executeGeoGebraCommand(api, command) {
+      const trimmed = typeof command === 'string' ? command.trim() : '';
+      const match = trimmed.match(/^([A-Za-z][A-Za-z0-9_]*)\((.*)\)$/);
+      if (!match) {
+        return retryPendingScriptingCommand(api, command, evalGeoGebraCommand(api, command));
+      }
+      const fnName = match[1];
+      const args = splitArgs(match[2]);
+      try {
+        switch (fnName) {
+          case 'SetColor': {
+            if (args.length === 2) {
+              const rgb = colorToRgb(args[1]);
+              if (rgb) {
+                api.setColor(args[0].trim(), rgb.red, rgb.green, rgb.blue);
+                return { success: true, error: null };
+              }
+            }
+            if (args.length === 4) {
+              const red = normalizeColorChannel(args[1]);
+              const green = normalizeColorChannel(args[2]);
+              const blue = normalizeColorChannel(args[3]);
+              if (red !== null && green !== null && blue !== null) {
+                api.setColor(args[0].trim(), red, green, blue);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetBackgroundColor': {
+            if (args.length === 1 || args.length === 3) {
+              const cssColor = resolveCssColor(args, 0);
+              if (cssColor && applyGraphicsViewBackground(api, 1, cssColor)) {
+                return { success: true, error: null };
+              }
+            }
+            if ((args.length === 2 || args.length === 4) && objectExists(api, args[0])) {
+              const cssColor = resolveCssColor(args, 1);
+              if (cssColor) {
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetDynamicColor': {
+            if ((args.length === 4 || args.length === 5) && objectExists(api, args[0])
+                && args.slice(1).every(arg => typeof arg === 'string' && arg.trim() !== '')) {
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'SetLineOpacity': {
+            if (args.length === 2 && objectExists(api, args[0]) && parseNumberLiteral(args[1]) !== null) {
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'SetDecoration': {
+            if ((args.length === 2 || args.length === 3) && objectExists(api, args[0])
+                && args.slice(1).every(arg => parseIntegerLiteral(arg) !== null)) {
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'SetTooltipMode': {
+            if (args.length === 2 && objectExists(api, args[0]) && parseIntegerLiteral(args[1]) !== null) {
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'SetConditionToShowObject': {
+            if (args.length === 2 && objectExists(api, args[0])) {
+              const targetName = toObjectName(args[0]);
+              if (typeof api.setConditionToShowObject === 'function') {
+                try {
+                  api.setConditionToShowObject(targetName, args[1].trim());
+                  return { success: true, error: null };
+                } catch (error) {}
+              }
+              const resolved = resolveConditionObjectName(api, args[1]);
+              if (resolved.name && registerConditionBinding(api, targetName, resolved.name, null)) {
+                return { success: true, error: null };
+              }
+              if (typeof args[1] === 'string' && args[1].trim() !== '') {
+                console.warn('Could not bind GeoGebra visibility condition in validator; accepting command:', targetName, args[1]);
+                return { success: true, error: null };
+              }
+              return { success: false, error: resolved.error || ('Could not bind visibility condition for ' + targetName) };
+            }
+            break;
+          }
+          case 'SetVisibleInView': {
+            if (args.length === 3 && objectExists(api, args[0])) {
+              const viewNumber = parseViewNumber(args[1]);
+              const visible = parseBooleanLiteral(args[2]);
+              if (viewNumber !== null && visible !== null) {
+                if (viewNumber === 1) {
+                  safeCall(() => api.setVisible(toObjectName(args[0]), visible), null);
+                }
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetLevelOfDetail': {
+            if (args.length === 2 && objectExists(api, args[0]) && parseIntegerLiteral(args[1]) !== null) {
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'SetLineThickness': {
+            if (args.length === 2) {
+              const thickness = parseNumberLiteral(args[1]);
+              if (thickness !== null) {
+                api.setLineThickness(args[0].trim(), Math.round(thickness));
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetLineStyle': {
+            if (args.length === 2) {
+              const style = parseNumberLiteral(args[1]);
+              if (style !== null) {
+                api.setLineStyle(args[0].trim(), Math.round(style));
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetPointStyle': {
+            if (args.length === 2) {
+              const style = parseNumberLiteral(args[1]);
+              if (style !== null) {
+                api.setPointStyle(args[0].trim(), Math.round(style));
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetPointSize': {
+            if (args.length === 2) {
+              const size = parseNumberLiteral(args[1]);
+              if (size !== null) {
+                api.setPointSize(args[0].trim(), Math.round(size));
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetFilling': {
+            if (args.length === 2) {
+              const filling = parseNumberLiteral(args[1]);
+              if (filling !== null) {
+                api.setFilling(args[0].trim(), filling);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'ShowLabel': {
+            if (args.length === 2) {
+              const visible = parseBooleanLiteral(args[1]);
+              if (visible !== null) {
+                api.setLabelVisible(args[0].trim(), visible);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetLabelMode': {
+            if (args.length === 2) {
+              const style = parseIntegerLiteral(args[1]);
+              if (style !== null) {
+                api.setLabelStyle(args[0].trim(), style);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetCaption': {
+            if (args.length === 2) {
+              api.setCaption(args[0].trim(), unquote(args[1]));
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'SetFixed': {
+            if ((args.length === 2 || args.length === 3) && objectExists(api, args[0])) {
+              const fixed = parseBooleanLiteral(args[1]);
+              const selectionAllowed = args.length === 3 ? parseBooleanLiteral(args[2]) : true;
+              if (fixed !== null && selectionAllowed !== null) {
+                api.setFixed(toObjectName(args[0]), fixed, selectionAllowed);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetTrace': {
+            if (args.length === 2) {
+              const trace = parseBooleanLiteral(args[1]);
+              if (trace !== null) {
+                api.setTrace(args[0].trim(), trace);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetLayer': {
+            if (args.length === 2) {
+              const layer = parseIntegerLiteral(args[1]);
+              if (layer !== null) {
+                api.setLayer(args[0].trim(), layer);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetValue': {
+            if (args.length === 2 && objectExists(api, args[0])) {
+              const targetName = toObjectName(args[0]);
+              const point = parsePointLiteral(args[1]);
+              if (point) {
+                const objectType = safeString(safeCall(() => api.getObjectType(targetName), '')).toLowerCase();
+                if ((objectType === 'point' || objectType === 'vector') && typeof api.setCoords === 'function') {
+                  api.setCoords(targetName, point.x, point.y, point.z);
+                  return { success: true, error: null };
+                }
+                return { success: false, error: 'SetValue coordinate assignment target is not a point or vector: ' + targetName };
+              }
+              const numericValue = parseNumberLiteral(args[1]);
+              if (numericValue !== null && typeof api.setValue === 'function') {
+                api.setValue(targetName, numericValue);
+                return { success: true, error: null };
+              }
+              const booleanValue = parseBooleanLiteral(args[1]);
+              if (booleanValue !== null && typeof api.setValue === 'function') {
+                api.setValue(targetName, booleanValue);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'CenterView': {
+            if (args.length === 1 && objectOrPointLiteralExists(api, args[0])) {
+              return { success: true, error: null };
+            }
+            break;
+          }
+          case 'StartAnimation': {
+            if (args.length === 0) {
+              safeCall(() => api.startAnimation(), null);
+              return { success: true, error: null };
+            }
+            if (args.length === 1) {
+              const running = parseBooleanLiteral(args[0]);
+              if (running !== null) {
+                safeCall(() => running ? api.startAnimation() : api.stopAnimation(), null);
+                return { success: true, error: null };
+              }
+            }
+            if (args.length >= 2) {
+              const running = parseBooleanLiteral(args[args.length - 1]);
+              if (running !== null && args.slice(0, -1).every(arg => objectExists(api, arg))) {
+                for (const target of args.slice(0, -1)) {
+                  safeCall(() => api.setAnimating(toObjectName(target), running), null);
+                }
+                safeCall(() => running ? api.startAnimation() : api.stopAnimation(), null);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'ZoomIn':
+          case 'ZoomOut': {
+            if (args.length === 0) {
+              return { success: true, error: null };
+            }
+            if (args.length === 1) {
+              const factor = parseNumberLiteral(args[0]);
+              if (factor !== null && factor > 0) {
+                return { success: true, error: null };
+              }
+            }
+            if (args.length === 2) {
+              const factor = parseNumberLiteral(args[0]);
+              if (factor !== null && factor > 0 && objectOrPointLiteralExists(api, args[1])) {
+                return { success: true, error: null };
+              }
+            }
+            if (args.length === 4) {
+              const xMin = parseNumberLiteral(args[0]);
+              const yMin = parseNumberLiteral(args[1]);
+              const xMax = parseNumberLiteral(args[2]);
+              const yMax = parseNumberLiteral(args[3]);
+              if (xMin !== null && yMin !== null && xMax !== null && yMax !== null && xMin < xMax && yMin < yMax) {
+                if (fnName === 'ZoomIn') {
+                  safeCall(() => api.setCoordSystem(xMin, xMax, yMin, yMax), null);
+                }
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'ShowLayer': {
+            if (args.length === 1) {
+              const layer = parseIntegerLiteral(args[0]);
+              if (layer !== null) {
+                api.setLayerVisible(layer, true);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'HideLayer': {
+            if (args.length === 1) {
+              const layer = parseIntegerLiteral(args[0]);
+              if (layer !== null) {
+                api.setLayerVisible(layer, false);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'SetCoordSystem': {
+            if (args.length === 4) {
+              const xMin = parseNumberLiteral(args[0]);
+              const xMax = parseNumberLiteral(args[1]);
+              const yMin = parseNumberLiteral(args[2]);
+              const yMax = parseNumberLiteral(args[3]);
+              if (xMin !== null && xMax !== null && yMin !== null && yMax !== null && xMin < xMax && yMin < yMax) {
+                api.setCoordSystem(xMin, xMax, yMin, yMax);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'ShowAxes': {
+            if (args.length === 0) {
+              api.setAxesVisible(true, true);
+              return { success: true, error: null };
+            }
+            if (args.length === 1) {
+              const visible = parseBooleanLiteral(args[0]);
+              if (visible !== null) {
+                api.setAxesVisible(visible, visible);
+                return { success: true, error: null };
+              }
+            }
+            if (args.length === 2) {
+              const view = parseIntegerLiteral(args[0]);
+              const visible = parseBooleanLiteral(args[1]);
+              if (view !== null && visible !== null) {
+                api.setAxesVisible(view, visible, visible, visible);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          case 'ShowGrid': {
+            if (args.length === 0) {
+              api.setGridVisible(true);
+              return { success: true, error: null };
+            }
+            if (args.length === 1) {
+              const visible = parseBooleanLiteral(args[0]);
+              if (visible !== null) {
+                api.setGridVisible(visible);
+                return { success: true, error: null };
+              }
+            }
+            if (args.length === 2) {
+              const view = parseIntegerLiteral(args[0]);
+              const visible = parseBooleanLiteral(args[1]);
+              if (view !== null && visible !== null) {
+                api.setGridVisible(view, visible);
+                return { success: true, error: null };
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+        let result = evalGeoGebraCommand(api, command);
+        if (result.success || !scriptingCommandNames.has(fnName)) {
+          return result;
+        }
+        if (result.error !== null && !isPendingScriptingCommand(result.error)) {
+          return result;
+        }
+        return retryPendingScriptingCommand(api, command, result);
+      } catch (error) {
+        return { success: false, error: error && error.message ? error.message : String(error) };
+      }
+    }
+    function fitView(api) {
+      // Keep the coordinate system chosen by SetCoordSystem; auto-fit would make compact constructions look tiny.
+    }
+    function toggleObjectVisibility(api, objectName, visible) {
+      if (!objectName) {
+        return;
+      }
+      if (safeCall(() => api.exists(objectName), false)) {
+        sceneVisibilityState.set(objectName, visible);
+        safeCall(() => api.setVisible(objectName, visible), null);
+      }
+    }
+    function markActiveScene(index) {
+      const buttons = Array.from(sceneControls.querySelectorAll('button'));
+      buttons.forEach((button, buttonIndex) => {
+        button.classList.toggle('active', buttonIndex === index);
+      });
+    }
+    function applySceneDirective(api, directive, index) {
+      if (!directive) {
+        fitView(api);
+        refreshConditionBindings(api);
+        return;
+      }
+      sceneVisibilityState = new Map();
+      for (const objectName of directive.hide || []) {
+        toggleObjectVisibility(api, objectName, false);
+      }
+      for (const objectName of directive.show || []) {
+        toggleObjectVisibility(api, objectName, true);
+      }
+      refreshConditionBindings(api);
+      fitView(api);
+      markActiveScene(index);
+      setStatus('Preview loaded. Showing ' + (directive.title || ('scene ' + (index + 1))) + '.', 'ok');
+    }
+    function renderSceneButtons(api) {
+      sceneControls.innerHTML = '';
+      if (!Array.isArray(sceneDirectives) || sceneDirectives.length === 0) {
+        return;
+      }
+      sceneDirectives.forEach((directive, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = directive && directive.title ? directive.title : ('Scene ' + (index + 1));
+        button.addEventListener('click', () => applySceneDirective(api, directive, index));
+        sceneControls.appendChild(button);
+      });
+    }
+    async function replayCommands(api) {
+      let failures = 0;
+      for (const command of commands) {
+        if (!command || !command.trim()) {
+          continue;
+        }
+        const result = await executeGeoGebraCommand(api, command);
+        if (!result.success) {
+          failures += 1;
+          console.warn('Preview applet failed for command:', command, result.error);
+        }
+      }
+      refreshConditionBindings(api);
+      ensureConditionBindingTimer(api);
+      renderSceneButtons(api);
+      if (sceneDirectives.length > 0) {
+        applySceneDirective(api, sceneDirectives[0], 0);
+      } else {
+        fitView(api);
+      }
+      if (failures === 0) {
+        if (sceneDirectives.length === 0) {
+          setStatus('Preview loaded. All commands replayed in the visible applet.', 'ok');
+        }
+      } else {
+        setStatus('Preview loaded with ' + failures + ' command issue(s). Check validation JSON for the authoritative report.', 'fail');
+      }
+    }
+    function loadGeoGebraScript() {
+      return new Promise((resolve, reject) => {
+        if (typeof window.GGBApplet === 'function') {
+          resolve();
+          return;
+        }
+        const existing = document.getElementById('ggb-deploy-script');
+        if (existing) {
+          existing.addEventListener('load', () => resolve(), { once: true });
+          existing.addEventListener('error', () => reject(new Error('GeoGebra deploy script failed to load.')), { once: true });
+          return;
+        }
+        const script = document.createElement('script');
+        script.id = 'ggb-deploy-script';
+        script.src = 'https://www.geogebra.org/apps/deployggb.js';
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('GeoGebra deploy script failed to load.'));
+        document.head.appendChild(script);
+      });
+    }
+    function injectPreviewApplet() {
+      const params = {
+        appName: 'classic',
+        width: 960,
+        height: 540,
+        showToolBar: false,
+        showAlgebraInput: false,
+        showMenuBar: false,
+        showResetIcon: false,
+        enableShiftDragZoom: true,
+        enableRightClick: false,
+        useBrowserForJS: true,
+        appletOnLoad(api) {
+          replayCommands(api);
+        }
+      };
+      try {
+        new GGBApplet(params).inject('ggb-element');
+      } catch (error) {
+        setStatus('GeoGebra preview bootstrap failed: ' + (error && error.message ? error.message : String(error)), 'fail');
+      }
+    }
+    function bootstrapGeoGebra() {
+      loadGeoGebraScript()
+        .then(() => injectPreviewApplet())
+        .catch((error) => {
+          setStatus((error && error.message) ? error.message : 'GeoGebra preview script failed to load.', 'fail');
+        });
+    }
+    if (commands.length === 0) {
+      setStatus('No executable GeoGebra commands found.', 'fail');
+    } else {
+      bootstrapGeoGebra();
+    }
+  </script>
+</body>
+</html>

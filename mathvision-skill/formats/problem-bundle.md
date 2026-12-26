@@ -9,7 +9,7 @@
   "id": "shortest_path_reflection",          // ASCII 短标识,小写加下划线
   "title": "Shortest path via reflection",   // 简短标题
   "input_mode": "problem",                   // "concept" | "problem"
-  "output_target": "manim",                  // 本 skill 固定为 "manim"
+  "output_target": "manim",                  // "manim" 或 "geogebra",按用户选的目标
   "scene_mode": "2d",                        // "2d" | "3d"
   "source": {                                // 原始输入的记录
     "source_type": "text",                   // "text" | "image" | "mixed"
@@ -41,7 +41,7 @@
 | `scene_mode` | 是 | `2d` 或 `3d`,拿不准用 `2d` |
 | `statement` | 是 | 独立、完整的题干,保持输入语言 |
 | `diagram` | 是 | 至少包含 `present` |
-| `output_target` | 平台补全 | 平台由任务设置写入,不是模型产出。本 skill 写 `"manim"` |
+| `output_target` | 平台补全 | 平台由任务设置写入,不是模型产出。写用户选的目标:`"manim"` 或 `"geogebra"` |
 | `source` | 平台补全 | 平台由输入记录写入,不是模型产出。自己按上面的形态填,`source_type` 取值依据:有文字无图为 `text`,有图无文字为 `image`,二者皆有为 `mixed`。`assets[].type` 取 `image`、`text` 或 `file` |
 
 平台里,模型只产出 `id`、`title`、`input_mode`、`scene_mode`、`statement`、`diagram` 这六个字段,`output_target` 和 `source` 由系统在落盘时补上。你自己落盘时要把它们补全,这样第二期入库不需要转换。
